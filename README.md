@@ -39,22 +39,28 @@ Per-filter-type settings can also be specified via the `filter-settings` mapping
 
 	filter-settings:
 	  lvk_gw:
-	    alert_type: "PRELIMINARY"
+	    alert_type: ["INITIAL", "UPDATE"]
 	  icecube_nu:
 	    alert_type: "initial"
 	    enable_coincidence: true
 
 The currently supported per-filter setings are:
 
+`alert_type` may be either a single alert type value or a list of them. When several are listed, the
+alert lifecycle is followed for each event: an alert of the same or a later stage than one already
+sent for the event (e.g. an UPDATE after an INITIAL alert, or a second UPDATE) is sent with
+`is_update` set, while an alert of an earlier stage, or a repeated delivery of the same alert, is
+ignored. Retractions are never followed up, so listing them has no effect.
+
 #### lvk_gw
-- alert_type: The alert type value to process. The default (and recommended) value is "INITIAL".
-              Valid values are: "EARLYWARNING", "PRELIMINARY" ," INITIAL" , "UPDATE" , and "RETRACTION"
+- alert_type: The alert type value(s) to process. The default (and recommended) value is "INITIAL".
+              Valid values are: "EARLYWARNING", "PRELIMINARY", "INITIAL", and "UPDATE".
 
 #### icecube_nu:
-- alert_type: The alert type value to process. The default (and recommended) value is "initial".
-              Valid values are: "initial", "subsequent", "update", and "retraction".
-              Alerts which do not include systematic uncertainties are only accepted when this is
-              "initial".
+- alert_type: The alert type value(s) to process. The default (and recommended) value is "initial".
+              Valid values are: "initial", "subsequent", and "update".
+              Alerts other than "initial" ones are only accepted if they include systematic
+              uncertainties.
 - enable_coincidence: Whether to look for coincidences with LVK BNS/NSBH alerts, producing
                       neutrino_coincident alerts. The default is false.
                       A neutrino arriving after a coincident LVK alert has passed is sent as
@@ -64,6 +70,10 @@ The currently supported per-filter setings are:
                       alert passes later a neutrino_coincident alert is sent for the neutrino: marked
                       as an update if a neutrino alert was already sent for it, or as a new alert if
                       it was too weak to be sent on its own. EHE neutrinos are not changed.
+
+#### superk_sn:
+- alert_type: The alert type value(s) to process. The default value is "initial".
+              Valid values are: "initial" and "update".
 
 #### Global settings
 

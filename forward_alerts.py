@@ -776,15 +776,73 @@ class AlertFilter:
 				return header[1], None
 		return None, None
 	
+	# The alert lifecycle of a filter's alert format: the alert type values which may be followed
+	# up, from earliest to latest, and the alert type value for retractions. Subclasses should set
+	# these; with the defaults no alert overrides a previous one.
+	ALERT_TYPE_ORDER = ()
+	RETRACTION_TYPE = None
+
+	@staticmethod
+	def normalize_alert_type(alert_type: str):
+		"""Put an alert type value in the canonical form (e.g. case) used by the alert format"""
+		return alert_type
+
+	def parse_alert_types(self, alert_type, default):
+		"""
+		Interpret a filter's alert_type setting, which may be a single alert type value or a list of
+		them.
+
+		Args:
+		    alert_type: The setting
+		    default: The alert type(s) the filter is recommended to process, for warning when others
+		             are configured
+		Return: A frozenset of normalized alert type values
+		"""
+		if isinstance(alert_type, str):
+			alert_type = [alert_type]
+		types = frozenset(self.normalize_alert_type(t) for t in alert_type)
+		if not types:
+			raise ValueError(f"{type(self).__name__}: no alert types were configured")
+		name = type(self).__name__
+		unknown = types - set(self.ALERT_TYPE_ORDER) - {self.RETRACTION_TYPE}
+		if unknown:
+			logger.warning(f"{name}: unrecognized alert type(s) {sorted(unknown)}")
+		if self.RETRACTION_TYPE in types:
+			logger.warning(f"{name}: {self.RETRACTION_TYPE} alerts are never followed up, so "
+			               "including them in the alert types has no effect")
+		if types != frozenset([default]):
+			logger.warning(f"{name}: alert types are {sorted(types)}, not {default}")
+		return types
+
 	def overrides_previous(self, old_meta, new_meta):
 		"""
 		Two messages with the same identifier may or may not be exact duplicates, and if not the new
 		message may or may not supersede the previous version. Forexample, a retraction may mean
 		that any scheduling for the previous version(s) should be abandoned.
-		
-		The default implementation always indicates that subsequent alerts are ignored.
+
+		The default implementation follows the filter's alert lifecycle (ALERT_TYPE_ORDER and
+		RETRACTION_TYPE):
+		- Nothing overrides a retraction, and a retraction overrides anything else.
+		- A message with identical metadata is a duplicate (e.g. the same message delivered again).
+		- Otherwise, a message overrides the previous one if its type is not earlier in the
+		  lifecycle, e.g. an update overrides an initial alert, or a later update, but an initial
+		  alert does not override an update.
+		Messages with types outside the lifecycle never override.
 		"""
-		return False
+		if not old_meta or not new_meta:
+			return False
+		old_type, new_type = old_meta.get("type"), new_meta.get("type")
+		if self.RETRACTION_TYPE is not None:
+			if old_type == self.RETRACTION_TYPE:
+				return False
+			if new_type == self.RETRACTION_TYPE:
+				return True
+		if old_meta == new_meta:
+			return False
+		order = self.ALERT_TYPE_ORDER
+		if old_type not in order or new_type not in order:
+			return False
+		return order.index(new_type) >= order.index(old_type)
 	
 	def should_follow_up(self, message, metadata):
 		"""
@@ -913,18 +971,26 @@ class LVKAlertFilter(AlertFilter):
 	LENSED_MAX_DEG2 = 900.        # 90% credible area <= 900 deg^2
 	LENSED_GOLD_DEG2 = 15.        # Gold < 15 deg^2
 	
+	ALERT_TYPE_ORDER = ("EARLYWARNING", "PRELIMINARY", "INITIAL", "UPDATE")
+	RETRACTION_TYPE = "RETRACTION"
+	
+	@staticmethod
+	def normalize_alert_type(alert_type: str):
+		return alert_type.upper()
+	
 	def __init__(self, history: RecentEventCache, sender: AlertSender, allow_tests: bool=False,
 	             obs_settings: ObservabilitySettings=None, alert_type="INITIAL",
 	             event_cache: RecentEventCache=None):
 		"""
 		Args:
+		    alert_type: The alert type(s) to process: a single value, e.g. "INITIAL", or a list,
+		                e.g. ["INITIAL", "UPDATE"]. When several are processed, an alert of a later
+		                type for an event which has already been sent is sent as an update.
 		    event_cache: Where to record passing BNS/NSBH events for coincidence checks by other
 		                 filters. Defaults to the shared module-level cache.
 		"""
 		super().__init__(history, sender, allow_tests, obs_settings)
-		self.allowed_alert_type = alert_type
-		if alert_type != "INITIAL":
-			logger.warning(f"LVKAlertFilter alert type is {alert_type}, not INITIAL")
+		self.allowed_alert_types = self.parse_alert_types(alert_type, "INITIAL")
 		self.event_cache = event_cache if event_cache is not None else recent_events
 	
 	def is_test(self, message, metadata):
@@ -938,13 +1004,11 @@ class LVKAlertFilter(AlertFilter):
 			t = message["event"]["time"]
 		else:
 			t = message["time_created"]
+		# The creation time distinguishes successive alerts of the same type (e.g. several UPDATE
+		# alerts) from repeated deliveries of the same alert
 		return message["superevent_id"], \
-		       {"type": message["alert_type"].upper(), "time": t}
-	
-	def overrides_previous(self, old_meta, new_meta):
-		# Retractions override previous alerts.
-		# If there were an interest in handling updates, etc., logic should be added here.
-		return old_meta["type"] == "INITIAL" and new_meta["type"] == "RETRACTION"
+		       {"type": self.normalize_alert_type(message["alert_type"]), "time": t,
+		        "created": message.get("time_created")}
 
 	def parse_chirp_mass_data(self, mass_data, source: str):
 		"""Validate chirp mass data in the form of a mapping with bin_edges and probabilities.
@@ -1030,8 +1094,9 @@ class LVKAlertFilter(AlertFilter):
 
 	
 	def should_follow_up(self, message, metadata):
-		alert_type = message["alert_type"].upper()
-		if alert_type != self.allowed_alert_type:
+		alert_type = self.normalize_alert_type(message["alert_type"])
+		# Retractions carry no event data, so cannot be followed up
+		if alert_type == self.RETRACTION_TYPE or alert_type not in self.allowed_alert_types:
 			return False, {}
 		
 		event = message["event"]
@@ -1244,11 +1309,21 @@ class IceCubeAlertFilter(AlertFilter):
 	                              # ... and |dT| < 10 minutes (COINCIDENCE_MAX_DT_S)
 	STD_PASTRO = 0.4              # standard: p_astro > 0.4
 	
+	ALERT_TYPE_ORDER = ("initial", "subsequent", "update")
+	RETRACTION_TYPE = "retraction"
+	
+	@staticmethod
+	def normalize_alert_type(alert_type: str):
+		return alert_type.lower()
+	
 	def __init__(self, history: RecentEventCache, sender: AlertSender, allow_tests: bool=False,
 	             obs_settings: ObservabilitySettings=None, alert_type="initial",
 	             enable_coincidence: bool=False, event_cache: RecentEventCache=None):
 		"""
 		Args:
+		    alert_type: The alert type(s) to process: a single value, e.g. "initial", or a list,
+		                e.g. ["initial", "update"]. When several are processed, an alert of a later
+		                type for an event which has already been sent is sent as an update.
 		    enable_coincidence: Whether to look for coincidences with LVK BNS/NSBH alerts which have
 		                        passed filtering, to produce neutrino_coincident alerts. When enabled,
 		                        neutrinos which pass the common criteria with p_astro > 0.3 are also
@@ -1257,9 +1332,7 @@ class IceCubeAlertFilter(AlertFilter):
 		                 shared module-level cache.
 		"""
 		super().__init__(history, sender, allow_tests, obs_settings)
-		self.allowed_alert_type = alert_type
-		if alert_type != "initial":
-			logger.warning(f"IceCubeAlertFilter alert type is {alert_type}, not initial")
+		self.allowed_alert_types = self.parse_alert_types(alert_type, "initial")
 		self.enable_coincidence = enable_coincidence
 		self.event_cache = event_cache if event_cache is not None else recent_events
 	
@@ -1272,30 +1345,27 @@ class IceCubeAlertFilter(AlertFilter):
 		# TODO: The GCN schema allows for a list of names, which can make things tricky.
 		#       For now, we hope that the list contains only one item.
 		return message["event_name"][0], \
-		       {"type": message["alert_type"], "time": message["alert_datetime"]}
-	
-	def overrides_previous(self, old_meta, new_meta):
-		# Retractions override previous alerts.
-		# If there were an interest in handling updates, etc., logic should be added here.
-		return new_meta["type"] == "retraction"
+		       {"type": self.normalize_alert_type(message["alert_type"]),
+		        "time": message["alert_datetime"]}
 	
 	def should_follow_up(self, message, metadata):
 		if message["alert_tense"] in ["archival", "planned"]:
 			return False, {}
 		alert_id, id_meta = self.alert_identifier(message, metadata)
-		if message["alert_type"] == "retraction":
+		alert_type = id_meta["type"]
+		if alert_type == self.RETRACTION_TYPE:
 			# a retracted neutrino must not be followed up later due to a coincidence
 			self.event_cache.remove(RecentEventCache.NEUTRINO, alert_id)
-		if message["alert_type"] != self.allowed_alert_type:
+		if alert_type not in self.allowed_alert_types:
 			return False, {}
 		# "ToOs should not be performed if an alert is retracted"
 		previous = self.history.get(RecentEventCache.HISTORY, alert_id)
-		if message["alert_type"] == "retraction" or \
-		  (previous is not None and (previous["meta"] or {}).get("type") == "retraction"):
+		if alert_type == self.RETRACTION_TYPE or \
+		  (previous is not None and (previous["meta"] or {}).get("type") == self.RETRACTION_TYPE):
 			return False, {}
-		# Maps including systematic uncertainties are expected only with later 'update' alerts, so
-		# this is required only when not processing 'initial' alerts.
-		if self.allowed_alert_type != "initial" and not message.get("systematic_included", False):
+		# Maps including systematic uncertainties are expected only with later alerts, so this is
+		# required only for alerts other than 'initial' ones.
+		if alert_type != "initial" and not message.get("systematic_included", False):
 			return False, {}
 		
 		# Requirements (§3):
@@ -1466,10 +1536,22 @@ class IceCubeAlertFilter(AlertFilter):
 
 # this might or might not be replaced by a more general supernova filter
 class SuperKAlertFilter(AlertFilter):
+	ALERT_TYPE_ORDER = ("initial", "update")
+	RETRACTION_TYPE = "retraction"
+	
+	@staticmethod
+	def normalize_alert_type(alert_type: str):
+		return alert_type.lower()
+	
 	def __init__(self, history: RecentEventCache, sender: AlertSender, allow_tests: bool=False,
 	             obs_settings: ObservabilitySettings=None, alert_type="initial"):
+		"""
+		Args:
+		    alert_type: The alert type(s) to process: a single value, e.g. "initial", or a list,
+		                e.g. ["initial", "update"].
+		"""
 		super().__init__(history, sender, allow_tests, obs_settings)
-		self.allowed_alert_type = alert_type
+		self.allowed_alert_types = self.parse_alert_types(alert_type, "initial")
 	
 	def is_test(self, message, metadata):
 		if super().is_test(message, metadata):
@@ -1483,15 +1565,14 @@ class SuperKAlertFilter(AlertFilter):
 			id = message["id"]
 		else:
 			id = message["id"][0]
-		return id, {"type": message["alert_type"], "time": message["alert_datetime"]}
-	
-	def overrides_previous(self, old_meta, new_meta):
-		# Retractions override previous alerts.
-		# If there were an interest in handling updates, etc., logic should be added here.
-		return new_meta["type"] == "retraction"
+		return id, {"type": self.normalize_alert_type(message["alert_type"]),
+		            "time": message["alert_datetime"]}
 	
 	def should_follow_up(self, message, metadata):
 		if message["alert_tense"] in ["archival", "planned"]:
+			return False, {}
+		alert_type = self.normalize_alert_type(message["alert_type"])
+		if alert_type == self.RETRACTION_TYPE or alert_type not in self.allowed_alert_types:
 			return False, {}
 		# Criteria:
 		# - Search Area maximum 100 sq deg
