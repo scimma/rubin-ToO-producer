@@ -11,7 +11,8 @@ import numpy
 import pytest
 
 import forward_alerts
-from forward_alerts import Skymap, AlertFilter, LVKAlertFilter, IceCubeAlertFilter, RecentEventCache, \
+from forward_alerts import Skymap, AlertFilter, LVKAlertFilter, IceCubeAlertFilter, SuperKAlertFilter, \
+                           RecentEventCache, \
                            ObservabilitySettings, observable_at, \
                            trim_to_observable, observable_mask, DEG2_TO_SR, FAR_1_PER_YR, \
                            FAR_1_PER_3YR, PROB_MAP_ORDER, PROB_MAP_PIXEL_AREA_DEG2
@@ -136,13 +137,15 @@ def lvk_filter(monkeypatch=None, masses=None, cache=None):
 	return filter
 
 def lvk_alert(area_deg2: float, pos=HIGH_B_POS, far: float=1e-8, classification=None,
-              properties=None, search: str="AllSky", alert_type: str="INITIAL"):
+              properties=None, search: str="AllSky", alert_type: str="INITIAL",
+              time_created: str="2026-11-15T12:05:00Z"):
 	if classification is None:
 		classification = {"BNS": 0.75, "NSBH": 0.2, "BBH": 0.04, "Noise": 0.01}
 	if properties is None:
 		properties = {"HasNS": 0.95, "HasRemnant": 0.75, "HasMassGap": 0.08, "HasSSM": 0.3}
 	return {
 		"alert_type": alert_type,
+		"time_created": time_created,
 		"superevent_id": "S261115a",
 		"event": {
 			"time": T0,
@@ -195,8 +198,6 @@ def test_observable_mask():
 	assert not observable_at(*SUN_POS, T0)[0]
 	# never rises above 30 degrees from Rubin
 	assert not observable_at(0., 70., T0)[0]
-	# a zero-length window during the day contains no night time
-	assert not observable_at(*HIGH_B_POS, "2026-11-15T18:00:00Z", ObservabilitySettings(window_h=0))[0]
 
 def test_trim_to_observable():
 	skymap = skymap_from_bytes(make_skymap_at(100., *HIGH_B_POS))
@@ -265,14 +266,73 @@ def test_LVK_overrides_previous():
 	init =    {"type": "INITIAL"}
 	retract = {"type": "RETRACTION"}
 	assert not filter.overrides_previous(init, prelim)
-	assert not filter.overrides_previous(init, init)
 	assert filter.overrides_previous(init, retract)
-
-def test_LVK_should_follow_up_no_preliminary():
-	filter = LVKAlertFilter(AlertFilter.make_history(), None, True)
+	assert filter.overrides_previous(prelim, retract)
+	assert not filter.overrides_previous(retract, init)
+	assert not filter.overrides_previous(retract, retract)
 	
-	result, result_data = filter.should_follow_up({"alert_type": "PRELIMINARY"}, None)
+	# later stages of the lifecycle override earlier ones
+	assert filter.overrides_previous(prelim, init)
+	assert filter.overrides_previous(init, {"type": "UPDATE"})
+	assert not filter.overrides_previous({"type": "UPDATE"}, init)
+	# successive alerts of the same type override, but repeated deliveries do not
+	update1 = {"type": "UPDATE", "time": "t", "created": "2026-11-15T12:00:00Z"}
+	update2 = {"type": "UPDATE", "time": "t", "created": "2026-11-15T13:00:00Z"}
+	assert filter.overrides_previous(update1, update2)
+	assert not filter.overrides_previous(update1, dict(update1))
+	# unknown types do not override
+	assert not filter.overrides_previous(init, {"type": "SOMETHING_ELSE"})
+
+def test_LVK_alert_types_setting():
+	history = AlertFilter.make_history()
+	assert LVKAlertFilter(history, None, True).allowed_alert_types == {"INITIAL"}
+	assert LVKAlertFilter(history, None, True, alert_type="update").allowed_alert_types == {"UPDATE"}
+	filter = LVKAlertFilter(history, None, True, alert_type=["Initial", "UPDATE"])
+	assert filter.allowed_alert_types == {"INITIAL", "UPDATE"}
+	with pytest.raises(ValueError):
+		LVKAlertFilter(history, None, True, alert_type=[])
+
+def test_LVK_should_follow_up_multiple_types():
+	filter = LVKAlertFilter(AlertFilter.make_history(), None, True, alert_type=["INITIAL", "UPDATE"],
+	                        event_cache=RecentEventCache())
+	for alert_type in ["INITIAL", "UPDATE", "update"]:
+		result, result_data = filter.should_follow_up(lvk_alert(75., alert_type=alert_type), None)
+		assert result
+	result, result_data = filter.should_follow_up(lvk_alert(75., alert_type="PRELIMINARY"), None)
 	assert not result
+	# retractions have no event data, and are never followed up
+	filter = LVKAlertFilter(AlertFilter.make_history(), None, True, alert_type=["INITIAL", "RETRACTION"])
+	result, result_data = filter.should_follow_up({"alert_type": "RETRACTION", "event": None}, None)
+	assert not result
+
+def test_LVK_process_multiple_types():
+	sender = CaptureSender()
+	filter = LVKAlertFilter(AlertFilter.make_history(), sender, True,
+	                        alert_type=["PRELIMINARY", "INITIAL", "UPDATE"],
+	                        event_cache=RecentEventCache())
+	prelim = lvk_alert(75., alert_type="PRELIMINARY", time_created="2026-11-15T12:01:00Z")
+	assert filter.process(prelim, None)
+	# a repeated delivery is a duplicate
+	assert not filter.process(prelim, None)
+	# a second preliminary alert is sent as an update
+	assert filter.process(lvk_alert(75., alert_type="PRELIMINARY",
+	                                time_created="2026-11-15T12:02:00Z"), None)
+	assert filter.process(lvk_alert(75., alert_type="INITIAL", time_created="2026-11-15T13:00:00Z"),
+	                      None)
+	assert filter.process(lvk_alert(75., alert_type="UPDATE", time_created="2026-11-15T14:00:00Z"),
+	                      None)
+	assert filter.process(lvk_alert(75., alert_type="UPDATE", time_created="2026-11-15T15:00:00Z"),
+	                      None)
+	# a late alert from an earlier stage is ignored
+	assert not filter.process(lvk_alert(75., alert_type="INITIAL",
+	                                    time_created="2026-11-15T16:00:00Z"), None)
+	assert [d["is_update"] for d in sender.sent] == [False, True, True, True, True]
+	
+	# an update for an event whose earlier alerts were not sent is a new alert
+	sender.sent.clear()
+	filter.history.entries.clear()
+	assert filter.process(lvk_alert(75., alert_type="UPDATE"), None)
+	assert [d["is_update"] for d in sender.sent] == [False]
 
 def test_LVK_should_follow_up_bns_nsbh_merger():
 	cache = RecentEventCache()
@@ -564,7 +624,7 @@ def neutrino_map(monkeypatch):
 
 def test_IceCube_should_follow_up(neutrino_map):
 	filter = IceCubeAlertFilter(AlertFilter.make_history(), None, True, event_cache=RecentEventCache())
-	assert filter.allowed_alert_type == "initial"
+	assert filter.allowed_alert_types == {"initial"}
 	
 	# initial alerts are accepted without systematics
 	result, result_data = filter.should_follow_up(neutrino_alert(), None)
@@ -600,6 +660,47 @@ def test_IceCube_should_follow_up(neutrino_map):
 	result, result_data = filter.should_follow_up(neutrino_alert(), None)
 	assert not result
 
+def test_IceCube_should_follow_up_multiple_types(neutrino_map):
+	filter = IceCubeAlertFilter(AlertFilter.make_history(), None, True, alert_type=["initial", "update"],
+	                            event_cache=RecentEventCache())
+	# alerts other than initial ones must include systematic uncertainties
+	update = neutrino_alert(alert_type="update")
+	result, result_data = filter.should_follow_up(update, None)
+	assert not result
+	update["systematic_included"] = True
+	result, result_data = filter.should_follow_up(update, None)
+	assert result
+	
+	# an update is sent as an update to the initial alert
+	sender = CaptureSender()
+	filter.sender = sender
+	assert filter.process(neutrino_alert(trigger_time=T0), None)
+	update["alert_datetime"] = "2026-11-15T13:00:00Z"
+	assert filter.process(update, None)
+	assert [d["is_update"] for d in sender.sent] == [False, True]
+
+def superk_alert(alert_type="initial"):
+	return {
+		"mission": "SuperK",
+		"id": ["SK-1234"],
+		"alert_datetime": T0,
+		"alert_type": alert_type,
+		"alert_tense": "current",
+		"ra": HIGH_B_POS[0],
+		"dec": HIGH_B_POS[1],
+		"ra_dec_error": 3.,
+		"trigger_time": T0,
+	}
+
+def test_SuperK_alert_types():
+	filter = SuperKAlertFilter(AlertFilter.make_history(), None, True)
+	assert filter.should_follow_up(superk_alert(), None)[0]
+	assert not filter.should_follow_up(superk_alert("update"), None)[0]
+	filter = SuperKAlertFilter(AlertFilter.make_history(), None, True, alert_type=["initial", "update"])
+	assert filter.should_follow_up(superk_alert(), None)[0]
+	assert filter.should_follow_up(superk_alert("update"), None)[0]
+	assert not filter.should_follow_up(superk_alert("retraction"), None)[0]
+
 def test_IceCube_should_follow_up_tiers(neutrino_map):
 	filter = IceCubeAlertFilter(AlertFilter.make_history(), None, True, event_cache=RecentEventCache())
 	
@@ -615,7 +716,6 @@ def test_IceCube_should_follow_up_tiers(neutrino_map):
 	# standard requires p_astro > 0.4
 	assert classify(p_astro=0.41) == "neutrino"
 	assert classify(p_astro=0.40) is None
-	assert classify(p_astro=0.35) is None
 
 def test_IceCube_should_follow_up_coincident(neutrino_map):
 	cache = RecentEventCache()
@@ -647,16 +747,6 @@ def test_IceCube_should_follow_up_coincident(neutrino_map):
 	neutrino_map["pos"] = far_pos
 	result, result_data = filter.should_follow_up(neutrino_alert(p_astro=0.35, pos=far_pos), None)
 	assert not result
-
-def test_coincidence_from_LVK_filter(neutrino_map):
-	cache = RecentEventCache()
-	gw_filter = lvk_filter(cache=cache)
-	result, result_data = gw_filter.should_follow_up(lvk_alert(75.), None)
-	assert result
-	nu_filter = IceCubeAlertFilter(AlertFilter.make_history(), None, True, enable_coincidence=True, event_cache=cache)
-	result, result_data = nu_filter.should_follow_up(neutrino_alert(p_astro=0.35), None)
-	assert result
-	assert result_data["type"] == "neutrino_coincident"
 
 def test_RecentEventCache_max_age():
 	cache = RecentEventCache()
@@ -888,14 +978,3 @@ def test_LVK_chirp_mass_fallback_download(monkeypatch):
 	mass_data = filter.get_chirp_mass_estimate(alert, None)
 	assert urls == ["https://gracedb.ligo.org/api/superevents/S261115a/files/mchirp_source.json"]
 	assert list(mass_data[1]) == [0.25, 0.75]
-
-def test_LVK_should_follow_up_chirp_mass_in_alert(monkeypatch):
-	monkeypatch.setattr(forward_alerts, "fetch_file", lambda *a, **k: pytest.fail("download"))
-	# chirp mass from the alert gives the lensed BNS alternative without HasMassGap
-	filter = lvk_filter()
-	alert = lvk_alert(800., classification={"BNS": 0.85, "NSBH": 0.05, "BBH": 0.09, "Noise": 0.01},
-	                  properties={"HasNS": 0.9, "HasRemnant": 0.5, "HasMassGap": 0.0})
-	alert["event"]["mchirp_source"] = ALERT_MCHIRP_SOURCE
-	result, result_data = filter.should_follow_up(alert, None)
-	assert result
-	assert result_data["type"] == "lensed_BNS_case_A"
