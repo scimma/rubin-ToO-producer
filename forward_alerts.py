@@ -787,7 +787,7 @@ class AlertFilter:
 		"""Put an alert type value in the canonical form (e.g. case) used by the alert format"""
 		return alert_type
 
-	def parse_alert_types(self, alert_type, default):
+	def parse_alert_types(self, alert_type: str | Sequence[str], default: str | Sequence[str]):
 		"""
 		Interpret a filter's alert_type setting, which may be a single alert type value or a list of
 		them.
@@ -800,7 +800,10 @@ class AlertFilter:
 		"""
 		if isinstance(alert_type, str):
 			alert_type = [alert_type]
+		if isinstance(default, str):
+			default = [default]
 		types = frozenset(self.normalize_alert_type(t) for t in alert_type)
+		default = frozenset(self.normalize_alert_type(t) for t in default)
 		if not types:
 			raise ValueError(f"{type(self).__name__}: no alert types were configured")
 		name = type(self).__name__
@@ -810,8 +813,8 @@ class AlertFilter:
 		if self.RETRACTION_TYPE in types:
 			logger.warning(f"{name}: {self.RETRACTION_TYPE} alerts are never followed up, so "
 			               "including them in the alert types has no effect")
-		if types != frozenset([default]):
-			logger.warning(f"{name}: alert types are {sorted(types)}, not {default}")
+		if types != default:
+			logger.warning(f"{name}: alert types are {sorted(types)}, not {sorted(default)}")
 		return types
 
 	def overrides_previous(self, old_meta, new_meta):
@@ -1005,7 +1008,9 @@ class LVKAlertFilter(AlertFilter):
 		else:
 			t = message["time_created"]
 		# The creation time distinguishes successive alerts of the same type (e.g. several UPDATE
-		# alerts) from repeated deliveries of the same alert
+		# alerts) from repeated deliveries of the same alert. It is not read by name, but
+		# overrides_previous treats identical metadata as a duplicate, and the event time is the
+		# same for every alert about a superevent, so without it a second UPDATE would be ignored.
 		return message["superevent_id"], \
 		       {"type": self.normalize_alert_type(message["alert_type"]), "time": t,
 		        "created": message.get("time_created")}
