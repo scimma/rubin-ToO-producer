@@ -54,7 +54,7 @@ ignored. Retractions are never followed up, so listing them has no effect.
 
 #### lvk_gw
 - alert_type: The alert type value(s) to process. The default (and recommended) value is "INITIAL".
-              Valid values are: "EARLYWARNING", "PRELIMINARY", "INITIAL", and "UPDATE".
+              Valid values are: "EARLYWARNING", "PRELIMINARY", "INITIAL", and "UPDATE", and "RETRACTION".
 
 #### icecube_nu:
 - alert_type: The alert type value(s) to process. The default (and recommended) value is "initial".
